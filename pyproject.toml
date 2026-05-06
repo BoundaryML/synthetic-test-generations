@@ -9,4 +9,5 @@ dependencies = [
     "google-genai>=1.75.0",
     "openai>=2.35.0",
     "pydantic>=2.13.4",
+    "textual>=8.2.5",
 ]

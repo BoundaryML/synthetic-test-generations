@@ -404,6 +404,11 @@ async def _cmd_create_async(args: argparse.Namespace) -> None:
         print("Discarded.")
 
 
+def cmd_tui(args: argparse.Namespace) -> None:
+    from tui import ScenariosApp
+    ScenariosApp().run()
+
+
 def cmd_show_scenario(scenario: TestScenario) -> None:
     """Print a scenario (used by both show and create)."""
     print(f"  ID:      {scenario.id}")
@@ -445,6 +450,8 @@ def main() -> None:
     create_p = sub.add_parser("create", help="AI-powered persona creation (checks for duplicates)")
     create_p.add_argument("description", nargs="+", help="Describe the persona you want")
 
+    sub.add_parser("tui", help="Launch interactive TUI")
+
     args = parser.parse_args()
     cmd = {
         "seed": cmd_seed,
@@ -454,6 +461,7 @@ def main() -> None:
         "remove": cmd_remove,
         "dump": cmd_dump,
         "create": cmd_create,
+        "tui": cmd_tui,
     }
     cmd[args.command](args)
 
