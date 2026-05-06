@@ -6,5 +6,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "baml-py>=0.222.0",
+    "google-genai>=1.75.0",
+    "openai>=2.35.0",
     "pydantic>=2.13.4",
 ]

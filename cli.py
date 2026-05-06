@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -17,6 +18,14 @@ from models import (
 )
 
 DEFAULT_DB = Path(__file__).parent / "scenarios.csv"
+DEFAULT_EMBEDDINGS = Path(__file__).parent / "scenarios_embeddings.json"
+
+# Stage 1: embedding recall — cast a wide net
+EMBEDDING_THRESHOLD = 0.45
+EMBEDDING_TOP_K = 50
+
+# Stage 2: LLM ranking — only candidates above this score are shown to the user
+LLM_SIMILARITY_THRESHOLD = 6  # out of 10
 
 
 # ── Seed data ────────────────────────────────────────────────────────
@@ -83,6 +92,12 @@ SEED_SCENARIOS: list[TestScenario] = [
 # ── Commands ─────────────────────────────────────────────────────────
 
 
+def _get_store(args: argparse.Namespace) -> "EmbeddingStore":
+    from embeddings import EmbeddingStore
+    emb_path = Path(args.db).with_name("scenarios_embeddings.json")
+    return EmbeddingStore(emb_path)
+
+
 def cmd_seed(args: argparse.Namespace) -> None:
     path = Path(args.db)
     existing = load_scenarios(path)
@@ -93,7 +108,12 @@ def cmd_seed(args: argparse.Namespace) -> None:
             existing.append(s)
             added += 1
     save_scenarios(existing, path)
-    print(f"Seeded {added} new scenario(s). Total: {len(existing)}.")
+    if added:
+        store = _get_store(args)
+        n = store.ensure_embedded(existing)
+        print(f"Seeded {added} new scenario(s), embedded {n}. Total: {len(existing)}.")
+    else:
+        print(f"Seeded {added} new scenario(s). Total: {len(existing)}.")
 
 
 def cmd_list(args: argparse.Namespace) -> None:
@@ -146,6 +166,8 @@ def cmd_add(args: argparse.Namespace) -> None:
     )
     scenarios.append(scenario)
     save_scenarios(scenarios, path)
+    store = _get_store(args)
+    store.embed_scenario(scenario)
     print(f"Added scenario '{args.id}'.")
 
 
@@ -158,6 +180,8 @@ def cmd_remove(args: argparse.Namespace) -> None:
         print(f"Scenario '{args.id}' not found.")
         sys.exit(1)
     save_scenarios(scenarios, path)
+    store = _get_store(args)
+    store.remove(args.id)
     print(f"Removed scenario '{args.id}'. Remaining: {len(scenarios)}.")
 
 
@@ -165,6 +189,230 @@ def cmd_dump(args: argparse.Namespace) -> None:
     scenarios = load_scenarios(Path(args.db))
     data = [s.model_dump() for s in scenarios]
     print(json.dumps(data, indent=2))
+
+
+# ── AI-powered create ───────────────────────────────────────────────
+
+
+def _summarize_chat(messages: list[ChatMessage]) -> str:
+    if not messages:
+        return "(no chat history)"
+    parts = [f"{m.role}: {m.content[:80]}" for m in messages[:3]]
+    return " | ".join(parts)
+
+
+def _print_generated(gen) -> None:
+    """Print a generated/cloned persona for user review."""
+    print(f"\n  ID:      {gen.id}")
+    print(f"  Persona: {gen.persona}")
+    print(f"  Age:     {gen.age}")
+    print(f"  Gender:  {gen.gender}")
+    print(f"  Chat History:")
+    for msg in gen.chat_history:
+        print(f"    [{msg.role}] {msg.content}")
+
+
+def _to_test_scenario(gen) -> TestScenario:
+    """Convert a BAML generated persona into a TestScenario."""
+    return TestScenario(
+        id=gen.id,
+        persona=gen.persona,
+        age=gen.age,
+        gender=Gender(gen.gender),
+        chat_history=[ChatMessage(role=m.role, content=m.content) for m in gen.chat_history],
+    )
+
+
+async def _score_candidates(request: str, candidates: list) -> list:
+    """Score all candidates against the request in parallel using async."""
+    from baml_client.async_client import b as ab
+
+    async def _score_one(candidate):
+        result = await ab.ScorePersona(request=request, candidate=candidate)
+        return candidate.id, result
+
+    results = await asyncio.gather(*[_score_one(c) for c in candidates])
+    return list(results)
+
+
+async def _generate_persona_async(request: str, avoid_ids: list[str]):
+    from baml_client.async_client import b as ab
+    return await ab.GeneratePersona(request=request, avoid_ids=avoid_ids)
+
+
+async def _clone_persona_async(original, modification_request: str, avoid_ids: list[str]):
+    from baml_client.async_client import b as ab
+    return await ab.CloneAndModifyPersona(
+        original_persona=original,
+        modification_request=modification_request,
+        avoid_ids=avoid_ids,
+    )
+
+
+def cmd_create(args: argparse.Namespace) -> None:
+    asyncio.run(_cmd_create_async(args))
+
+
+async def _cmd_create_async(args: argparse.Namespace) -> None:
+    from baml_client.types import ExistingPersona
+
+    path = Path(args.db)
+    scenarios = load_scenarios(path)
+    request = " ".join(args.description)
+    store = _get_store(args)
+
+    print(f"\nRequest: \"{request}\"")
+
+    # Ensure all existing scenarios are embedded
+    n = store.ensure_embedded(scenarios)
+    if n:
+        print(f"Embedded {n} scenario(s) that were missing vectors.")
+
+    # ── Stage 1: Embedding recall ────────────────────────────────────
+    print("Stage 1: Embedding search...")
+    embedding_matches = store.find_similar(
+        request, scenarios, threshold=EMBEDDING_THRESHOLD, top_k=EMBEDDING_TOP_K,
+    )
+
+    existing_ids = [s.id for s in scenarios]
+
+    # ── Stage 2: LLM scoring in parallel (async) ────────────────────
+    ranked_matches: list[tuple[TestScenario, object, float]] = []
+
+    if embedding_matches:
+        print(f"  Found {len(embedding_matches)} candidate(s) by embedding similarity.")
+        print(f"Stage 2: LLM scoring ({len(embedding_matches)} calls in parallel)...")
+
+        emb_scores = {s.id: score for s, score in embedding_matches}
+
+        candidates = [
+            ExistingPersona(
+                id=s.id,
+                persona=s.persona,
+                age=s.age,
+                gender=s.gender.value,
+                chat_history_summary=_summarize_chat(s.chat_history),
+            )
+            for s, _score in embedding_matches
+        ]
+
+        results = await _score_candidates(request, candidates)
+
+        for cid, score_result in results:
+            if score_result.similarity_score >= LLM_SIMILARITY_THRESHOLD:
+                scenario = next((s for s in scenarios if s.id == cid), None)
+                if scenario:
+                    ranked_matches.append(
+                        (scenario, score_result, emb_scores.get(cid, 0.0))
+                    )
+
+        ranked_matches.sort(key=lambda x: x[1].similarity_score, reverse=True)
+    else:
+        print("  No embedding candidates found.")
+
+    if ranked_matches:
+        print(f"\nFound {len(ranked_matches)} similar persona(s):\n")
+        for i, (scenario, m, emb_score) in enumerate(ranked_matches, 1):
+            print(f"  {i}. [{scenario.id}] (LLM: {m.similarity_score}/10, embedding: {emb_score:.2f})")
+            print(f"     {scenario.persona}")
+            print(f"     Reason: {m.similarity_reason}\n")
+
+        print("What would you like to do?")
+        print("  [u] Use an existing persona (no changes)")
+        print("  [c] Clone an existing one with modifications")
+        print("  [n] Create a brand new persona anyway")
+        print()
+        choice = input("Choice [u/c/n]: ").strip().lower()
+
+        if choice == "u":
+            if len(ranked_matches) == 1:
+                pick = ranked_matches[0][0].id
+            else:
+                pick_input = input(f"Which one? Enter ID (or number 1-{len(ranked_matches)}): ").strip()
+                if pick_input.isdigit() and 1 <= int(pick_input) <= len(ranked_matches):
+                    pick = ranked_matches[int(pick_input) - 1][0].id
+                else:
+                    pick = pick_input
+
+            found = next((s for s in scenarios if s.id == pick), None)
+            if not found:
+                print(f"Persona '{pick}' not found.")
+                sys.exit(1)
+            print(f"\nUsing existing persona '{pick}':")
+            cmd_show_scenario(found)
+            return
+
+        elif choice == "c":
+            if len(ranked_matches) == 1:
+                pick = ranked_matches[0][0].id
+            else:
+                pick_input = input(f"Which one to clone? Enter ID (or number 1-{len(ranked_matches)}): ").strip()
+                if pick_input.isdigit() and 1 <= int(pick_input) <= len(ranked_matches):
+                    pick = ranked_matches[int(pick_input) - 1][0].id
+                else:
+                    pick = pick_input
+
+            original = next((s for s in scenarios if s.id == pick), None)
+            if not original:
+                print(f"Persona '{pick}' not found.")
+                sys.exit(1)
+
+            mod = input("What modifications do you want? ").strip()
+            if not mod:
+                mod = request
+
+            print("\nGenerating modified clone...")
+            original_summary = ExistingPersona(
+                id=original.id,
+                persona=original.persona,
+                age=original.age,
+                gender=original.gender.value,
+                chat_history_summary=_summarize_chat(original.chat_history),
+            )
+            cloned = await _clone_persona_async(original_summary, mod, existing_ids)
+            _print_generated(cloned)
+
+            confirm = input("\nSave this persona? [y/n]: ").strip().lower()
+            if confirm == "y":
+                new_scenario = _to_test_scenario(cloned)
+                scenarios.append(new_scenario)
+                save_scenarios(scenarios, path)
+                store.embed_scenario(new_scenario)
+                print(f"Saved '{cloned.id}'.")
+            else:
+                print("Discarded.")
+            return
+
+        # choice == "n" falls through to generation below
+
+    else:
+        print("\nNo similar personas found after ranking.")
+
+    # Generate a brand new persona
+    print("\nGenerating new persona...")
+    generated = await _generate_persona_async(request, existing_ids)
+    _print_generated(generated)
+
+    confirm = input("\nSave this persona? [y/n]: ").strip().lower()
+    if confirm == "y":
+        new_scenario = _to_test_scenario(generated)
+        scenarios.append(new_scenario)
+        save_scenarios(scenarios, path)
+        store.embed_scenario(new_scenario)
+        print(f"Saved '{generated.id}'.")
+    else:
+        print("Discarded.")
+
+
+def cmd_show_scenario(scenario: TestScenario) -> None:
+    """Print a scenario (used by both show and create)."""
+    print(f"  ID:      {scenario.id}")
+    print(f"  Persona: {scenario.persona}")
+    print(f"  Age:     {scenario.age}")
+    print(f"  Gender:  {scenario.gender.value}")
+    print(f"  Chat History ({len(scenario.chat_history)} messages):")
+    for msg in scenario.chat_history:
+        print(f"    [{msg.role}] {msg.content}")
 
 
 # ── Main ─────────────────────────────────────────────────────────────
@@ -194,6 +442,9 @@ def main() -> None:
 
     sub.add_parser("dump", help="Dump all scenarios as JSON")
 
+    create_p = sub.add_parser("create", help="AI-powered persona creation (checks for duplicates)")
+    create_p.add_argument("description", nargs="+", help="Describe the persona you want")
+
     args = parser.parse_args()
     cmd = {
         "seed": cmd_seed,
@@ -202,6 +453,7 @@ def main() -> None:
         "add": cmd_add,
         "remove": cmd_remove,
         "dump": cmd_dump,
+        "create": cmd_create,
     }
     cmd[args.command](args)
 

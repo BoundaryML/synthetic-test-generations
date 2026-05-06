@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Generated BAML client (regenerate with: baml-cli generate)
+baml_client/
