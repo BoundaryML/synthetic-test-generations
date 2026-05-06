@@ -235,18 +235,106 @@ async def _score_candidates(request: str, candidates: list) -> list:
     return list(results)
 
 
-async def _generate_persona_async(request: str, avoid_ids: list[str]):
+async def _assess_context_async(request: str, gathered_context: str):
     from baml_client.async_client import b as ab
-    return await ab.GeneratePersona(request=request, avoid_ids=avoid_ids)
+    return await ab.AssessContext(request=request, gathered_context=gathered_context)
 
 
-async def _clone_persona_async(original, modification_request: str, avoid_ids: list[str]):
+async def _generate_persona_async(request: str, context: str, avoid_ids: list[str]):
+    from baml_client.async_client import b as ab
+    return await ab.GeneratePersona(request=request, context=context, avoid_ids=avoid_ids)
+
+
+async def _clone_persona_async(original, modification_request: str, context: str, avoid_ids: list[str]):
     from baml_client.async_client import b as ab
     return await ab.CloneAndModifyPersona(
         original_persona=original,
         modification_request=modification_request,
+        context=context,
         avoid_ids=avoid_ids,
     )
+
+
+async def _refine_persona_async(request: str, context: str, current, feedback: str, avoid_ids: list[str]):
+    from baml_client.async_client import b as ab
+    return await ab.RefinePersona(
+        original_request=request,
+        context=context,
+        current_persona=current,
+        feedback=feedback,
+        avoid_ids=avoid_ids,
+    )
+
+
+async def _gather_context(request: str) -> str:
+    """Interview loop: assess context, ask follow-up questions until sufficient."""
+    gathered = ""
+    round_num = 0
+
+    while True:
+        round_num += 1
+        print(f"\nAssessing context (round {round_num})...")
+        assessment = await _assess_context_async(request, gathered)
+
+        print(f"  {assessment.summary}")
+
+        if assessment.has_enough_context:
+            print("  Context is sufficient.")
+            break
+
+        skip_hint = " (type 'done' to skip remaining questions)" if round_num > 1 else ""
+        print(f"\n  Need more details ({len(assessment.questions)} question(s)):{skip_hint}\n")
+        entries = []
+        done = False
+        for i, q in enumerate(assessment.questions, 1):
+            print(f"  {i}. {q.question}")
+            print(f"     [dim reason: {q.why}]")
+            answer = input(f"     > ").strip()
+            if answer.lower() == "done":
+                # Mark remaining questions as skipped so LLM won't re-ask
+                for remaining in assessment.questions[i - 1:]:
+                    entries.append(f"Q: {remaining.question}\nA: [user skipped]")
+                done = True
+                break
+            elif answer:
+                entries.append(f"Q: {q.question}\nA: {answer}")
+            else:
+                entries.append(f"Q: {q.question}\nA: [user skipped]")
+
+        if entries:
+            gathered += ("\n\n" if gathered else "") + "\n\n".join(entries)
+
+        if done:
+            print("  Proceeding with what we have.")
+            break
+
+    return gathered
+
+
+async def _review_loop(generated, request, context, existing_ids, scenarios, path, store):
+    """Review loop: show generated persona, accept feedback or save."""
+    current = generated
+    while True:
+        _print_generated(current)
+        print("\n  [s] Save  [f] Give feedback to revise  [d] Discard")
+        choice = input("  > ").strip().lower()
+
+        if choice == "s":
+            new_scenario = _to_test_scenario(current)
+            scenarios.append(new_scenario)
+            save_scenarios(scenarios, path)
+            store.embed_scenario(new_scenario)
+            print(f"Saved '{current.id}'.")
+            return
+        elif choice == "f":
+            feedback = input("  Feedback: ").strip()
+            if not feedback:
+                continue
+            print("\n  Refining...")
+            current = await _refine_persona_async(request, context, current, feedback, existing_ids)
+        elif choice == "d":
+            print("Discarded.")
+            return
 
 
 def cmd_create(args: argparse.Namespace) -> None:
@@ -361,6 +449,9 @@ async def _cmd_create_async(args: argparse.Namespace) -> None:
             if not mod:
                 mod = request
 
+            # Context interview for the clone
+            context = await _gather_context(f"{request} (modifying {pick}: {mod})")
+
             print("\nGenerating modified clone...")
             original_summary = ExistingPersona(
                 id=original.id,
@@ -369,18 +460,8 @@ async def _cmd_create_async(args: argparse.Namespace) -> None:
                 gender=original.gender.value,
                 chat_history_summary=_summarize_chat(original.chat_history),
             )
-            cloned = await _clone_persona_async(original_summary, mod, existing_ids)
-            _print_generated(cloned)
-
-            confirm = input("\nSave this persona? [y/n]: ").strip().lower()
-            if confirm == "y":
-                new_scenario = _to_test_scenario(cloned)
-                scenarios.append(new_scenario)
-                save_scenarios(scenarios, path)
-                store.embed_scenario(new_scenario)
-                print(f"Saved '{cloned.id}'.")
-            else:
-                print("Discarded.")
+            cloned = await _clone_persona_async(original_summary, mod, context, existing_ids)
+            await _review_loop(cloned, request, context, existing_ids, scenarios, path, store)
             return
 
         # choice == "n" falls through to generation below
@@ -388,20 +469,13 @@ async def _cmd_create_async(args: argparse.Namespace) -> None:
     else:
         print("\nNo similar personas found after ranking.")
 
+    # Context interview
+    context = await _gather_context(request)
+
     # Generate a brand new persona
     print("\nGenerating new persona...")
-    generated = await _generate_persona_async(request, existing_ids)
-    _print_generated(generated)
-
-    confirm = input("\nSave this persona? [y/n]: ").strip().lower()
-    if confirm == "y":
-        new_scenario = _to_test_scenario(generated)
-        scenarios.append(new_scenario)
-        save_scenarios(scenarios, path)
-        store.embed_scenario(new_scenario)
-        print(f"Saved '{generated.id}'.")
-    else:
-        print("Discarded.")
+    generated = await _generate_persona_async(request, context, existing_ids)
+    await _review_loop(generated, request, context, existing_ids, scenarios, path, store)
 
 
 def cmd_tui(args: argparse.Namespace) -> None:

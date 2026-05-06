@@ -12,11 +12,13 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import (
+    Button,
     DataTable,
     Footer,
     Header,
     Input,
     Label,
+    ProgressBar,
     RichLog,
     Static,
 )
@@ -162,8 +164,8 @@ class CreateScreen(ModalScreen[TestScenario | None]):
         align: center middle;
     }
     #create-box {
-        width: 100;
-        max-height: 90%;
+        width: 105;
+        max-height: 92%;
         background: $surface;
         border: thick $accent;
         padding: 1 2;
@@ -171,23 +173,74 @@ class CreateScreen(ModalScreen[TestScenario | None]):
     #create-input {
         margin-bottom: 1;
     }
-    #create-log {
+    #status-log {
         height: auto;
-        max-height: 30;
-        min-height: 5;
+        max-height: 12;
+        min-height: 3;
         border: round $primary;
         padding: 0 1;
         margin-top: 1;
     }
-    #match-actions {
+    #action-input {
+        margin-top: 1;
+    }
+
+    /* ── Interview Q&A section ── */
+    #qa-section {
         margin-top: 1;
         height: auto;
     }
-    #match-actions Label {
-        margin-bottom: 0;
+    #qa-history {
+        height: auto;
+        max-height: 10;
+        border: round $surface-lighten-2;
+        padding: 0 1;
+        margin-bottom: 1;
     }
-    #action-input {
+    #question-card {
+        background: $primary-background;
+        border: wide $primary;
+        padding: 1 2;
+        margin-bottom: 1;
+        height: auto;
+    }
+    #question-text {
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #question-why {
+        color: $text-muted;
+    }
+    #question-progress {
+        height: auto;
+        margin-bottom: 1;
+    }
+    #qa-input {
+        margin-bottom: 1;
+    }
+    #qa-buttons {
+        height: 3;
+        margin-bottom: 1;
+    }
+    #qa-buttons Button {
+        margin-right: 1;
+    }
+    #btn-skip-question {
+        background: $warning 30%;
+    }
+    #btn-done {
+        background: $error 30%;
+    }
+    #review-buttons {
+        height: 3;
         margin-top: 1;
+    }
+    #review-buttons Button {
+        margin-right: 1;
+    }
+
+    .hidden {
+        display: none;
     }
     """
 
@@ -196,23 +249,48 @@ class CreateScreen(ModalScreen[TestScenario | None]):
         self._scenarios: list[TestScenario] = []
         self._store: EmbeddingStore | None = None
         self._ranked: list[tuple[TestScenario, object, float]] = []
-        self._phase = "describe"  # describe -> matching -> choose -> modify -> generating -> confirm
+        self._phase = "describe"
+        # Context interview state
+        self._gathered_context = ""
+        self._pending_questions: list = []
+        self._current_q_index = 0
+        self._interview_round = 0
+        self._interview_for = "new"  # "new" or "clone"
+        self._clone_modification = ""
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="create-box"):
             yield Label("[bold]Create New Persona[/bold]")
             yield Label("[dim]Describe the persona you want:[/dim]")
             yield Input(id="create-input", placeholder="e.g. a sarcastic teenager who hates homework")
-            yield RichLog(id="create-log", markup=True)
-            with Vertical(id="match-actions"):
-                pass
+            yield RichLog(id="status-log", markup=True)
             yield Input(id="action-input", placeholder="", classes="hidden")
+
+            # ── Interview Q&A section (hidden until needed) ──
+            with Vertical(id="qa-section", classes="hidden"):
+                yield Static("", id="question-progress")
+                yield RichLog(id="qa-history", markup=True)
+                with Vertical(id="question-card"):
+                    yield Static("", id="question-text")
+                    yield Static("", id="question-why")
+                yield Input(id="qa-input", placeholder="Your answer...")
+                with Horizontal(id="qa-buttons"):
+                    yield Button("Submit", id="btn-submit", variant="primary")
+                    yield Button("Skip Question", id="btn-skip-question", variant="warning")
+                    yield Button("Done, Generate Now", id="btn-done", variant="error")
+
+            # ── Review buttons (hidden until persona generated) ──
+            with Horizontal(id="review-buttons", classes="hidden"):
+                yield Button("Save", id="btn-save", variant="success")
+                yield Button("Give Feedback", id="btn-feedback", variant="primary")
+                yield Button("Discard", id="btn-discard", variant="error")
 
     def on_mount(self) -> None:
         self._scenarios = load_scenarios(DB_PATH)
         self._store = EmbeddingStore(EMBEDDINGS_PATH)
-        self.query_one("#action-input").add_class("hidden")
         self.query_one("#create-input").focus()
+
+    # ── Input handlers ───────────────────────────────────────────────
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "create-input" and self._phase == "describe":
@@ -234,13 +312,11 @@ class CreateScreen(ModalScreen[TestScenario | None]):
                     self._phase = "modify"
                     self._ask_modification()
                 else:
-                    log = self.query_one("#create-log", RichLog)
-                    log.write("[dim]Enter the number to clone:[/dim]")
+                    self.query_one("#status-log", RichLog).write("[dim]Enter the number to clone:[/dim]")
             elif choice == "n":
                 self._generate_new()
             else:
-                log = self.query_one("#create-log", RichLog)
-                log.write("[yellow]Enter u, c, or n[/yellow]")
+                self.query_one("#status-log", RichLog).write("[yellow]Enter u, c, or n[/yellow]")
 
         elif event.input.id == "action-input" and self._phase == "pick_clone":
             val = event.input.value.strip()
@@ -253,37 +329,145 @@ class CreateScreen(ModalScreen[TestScenario | None]):
         elif event.input.id == "action-input" and self._phase == "modify":
             mod = event.input.value.strip() or self._request
             event.input.value = ""
-            event.input.disabled = True
-            self._run_clone(mod)
+            self._clone_modification = mod
+            self._interview_for = "clone"
+            self.query_one("#action-input").add_class("hidden")
+            self._run_interview(f"{self._request} (modifying {self._clone_target.id}: {mod})")
 
-        elif event.input.id == "action-input" and self._phase == "confirm":
+        elif event.input.id == "qa-input" and self._phase == "interview":
+            self._submit_answer()
+
+        elif event.input.id == "action-input" and self._phase == "review":
             choice = event.input.value.strip().lower()
             event.input.value = ""
-            if choice == "y":
+            if choice == "s":
                 self._save_and_close()
-            elif choice == "n":
+            elif choice == "f":
+                self._phase = "feedback"
+                inp = self.query_one("#action-input", Input)
+                inp.placeholder = "What would you change?"
+                inp.focus()
+            elif choice == "d":
                 self.dismiss(None)
 
+        elif event.input.id == "action-input" and self._phase == "feedback":
+            feedback = event.input.value.strip()
+            event.input.value = ""
+            if not feedback:
+                return
+            self.query_one("#action-input", Input).disabled = True
+            self._run_refine(feedback)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if self._phase == "interview":
+            if event.button.id == "btn-submit":
+                self._submit_answer()
+            elif event.button.id == "btn-skip-question":
+                self._skip_current_question()
+            elif event.button.id == "btn-done":
+                self._done_generating()
+        elif self._phase == "review":
+            if event.button.id == "btn-save":
+                self._save_and_close()
+            elif event.button.id == "btn-feedback":
+                self._phase = "feedback"
+                inp = self.query_one("#action-input", Input)
+                inp.remove_class("hidden")
+                inp.placeholder = "What would you change?"
+                inp.focus()
+            elif event.button.id == "btn-discard":
+                self.dismiss(None)
+
+    # ── Interview Q&A logic ──────────────────────────────────────────
+
+    def _submit_answer(self) -> None:
+        inp = self.query_one("#qa-input", Input)
+        answer = inp.value.strip()
+        inp.value = ""
+        q = self._pending_questions[self._current_q_index]
+
+        entry = f"Q: {q.question}\nA: {answer if answer else '[user skipped]'}"
+        self._gathered_context += ("\n\n" if self._gathered_context else "") + entry
+
+        history = self.query_one("#qa-history", RichLog)
+        if answer:
+            history.write(f"[bold cyan]Q:[/bold cyan] {q.question}")
+            history.write(f"[bold green]A:[/bold green] {answer}\n")
+        else:
+            history.write(f"[bold cyan]Q:[/bold cyan] {q.question}")
+            history.write(f"[dim]A: (skipped)[/dim]\n")
+
+        self._advance_question()
+
+    def _skip_current_question(self) -> None:
+        q = self._pending_questions[self._current_q_index]
+        entry = f"Q: {q.question}\nA: [user skipped]"
+        self._gathered_context += ("\n\n" if self._gathered_context else "") + entry
+
+        history = self.query_one("#qa-history", RichLog)
+        history.write(f"[bold cyan]Q:[/bold cyan] {q.question}")
+        history.write(f"[dim]A: (skipped)[/dim]\n")
+
+        self._advance_question()
+
+    def _advance_question(self) -> None:
+        self._current_q_index += 1
+        if self._current_q_index < len(self._pending_questions):
+            self._show_question()
+        else:
+            self._run_interview(self._interview_request)
+
+    def _done_generating(self) -> None:
+        # Mark all remaining questions as skipped
+        for remaining in self._pending_questions[self._current_q_index:]:
+            entry = f"Q: {remaining.question}\nA: [user skipped]"
+            self._gathered_context += ("\n\n" if self._gathered_context else "") + entry
+        self.query_one("#qa-section").add_class("hidden")
+        self.query_one("#status-log", RichLog).write("[yellow]Skipping remaining questions.[/yellow]")
+        if self._interview_for == "clone":
+            self._do_clone()
+        else:
+            self._do_generate()
+
+    def _show_question(self) -> None:
+        q = self._pending_questions[self._current_q_index]
+        i = self._current_q_index + 1
+        total = len(self._pending_questions)
+
+        self.query_one("#question-progress", Static).update(
+            f"[bold]Round {self._interview_round}[/bold]  "
+            f"Question [bold]{i}[/bold] of [bold]{total}[/bold]"
+        )
+        self.query_one("#question-text", Static).update(q.question)
+        self.query_one("#question-why", Static).update(f"[dim italic]Why: {q.why}[/dim italic]")
+        self.query_one("#qa-input", Input).focus()
+
+    def _enter_interview(self, questions: list) -> None:
+        self._pending_questions = questions
+        self._current_q_index = 0
+        self._phase = "interview"
+
+        self.query_one("#action-input").add_class("hidden")
+        self.query_one("#qa-section").remove_class("hidden")
+        self._show_question()
+        self.query_one("#qa-input", Input).focus()
+
+    # ── Matching / similarity ────────────────────────────────────────
+
     def _ask_modification(self) -> None:
-        log = self.query_one("#create-log", RichLog)
-        log.write(f"\n[bold]Cloning:[/bold] {self._clone_target.id}")
+        self.query_one("#status-log", RichLog).write(f"\n[bold]Cloning:[/bold] {self._clone_target.id}")
         inp = self.query_one("#action-input", Input)
+        inp.remove_class("hidden")
         inp.placeholder = "What modifications? (blank = use original request)"
         inp.focus()
 
     def _use_existing(self) -> None:
-        if len(self._ranked) == 1:
-            self.dismiss(None)
-            self.app.push_screen(DetailScreen(self._ranked[0][0]))
-        else:
-            log = self.query_one("#create-log", RichLog)
-            log.write("[dim]Showing top match.[/dim]")
-            self.dismiss(None)
-            self.app.push_screen(DetailScreen(self._ranked[0][0]))
+        self.dismiss(None)
+        self.app.push_screen(DetailScreen(self._ranked[0][0]))
 
     @work(thread=True)
     def _run_matching(self) -> None:
-        log = self.query_one("#create-log", RichLog)
+        log = self.query_one("#status-log", RichLog)
         log.write("\n[dim]Stage 1: Embedding search...[/dim]")
 
         n = self._store.ensure_embedded(self._scenarios)
@@ -296,12 +480,12 @@ class CreateScreen(ModalScreen[TestScenario | None]):
         )
 
         if not matches:
-            log.write("[dim]No embedding candidates. Generating new persona...[/dim]")
+            log.write("[dim]No embedding candidates.[/dim]")
             self.app.call_from_thread(self._generate_new)
             return
 
         log.write(f"[dim]  Found {len(matches)} candidate(s).[/dim]")
-        log.write(f"[dim]Stage 2: LLM scoring ({len(matches)} calls in parallel)...[/dim]")
+        log.write(f"[dim]Stage 2: LLM scoring ({len(matches)} in parallel)...[/dim]")
 
         from baml_client.types import ExistingPersona
 
@@ -344,19 +528,56 @@ class CreateScreen(ModalScreen[TestScenario | None]):
             inp.placeholder = "u / c / n"
             self.app.call_from_thread(inp.focus)
         else:
-            log.write("[dim]No strong LLM matches. Generating new persona...[/dim]")
+            log.write("[dim]No strong matches found.[/dim]")
             self.app.call_from_thread(self._generate_new)
 
-    @work(thread=True)
+    # ── Interview orchestration ──────────────────────────────────────
+
     def _generate_new(self) -> None:
-        log = self.query_one("#create-log", RichLog)
+        self._interview_for = "new"
+        self._run_interview(self._request)
+
+    @work(thread=True)
+    def _run_interview(self, request: str) -> None:
+        self._interview_request = request
+        self._interview_round += 1
+        log = self.query_one("#status-log", RichLog)
+        log.write(f"\n[dim]Assessing context (round {self._interview_round})...[/dim]")
+
+        loop = asyncio.new_event_loop()
+        try:
+            assessment = loop.run_until_complete(
+                _assess_context_async(request, self._gathered_context)
+            )
+        finally:
+            loop.close()
+
+        log.write(f"  [dim]{assessment.summary}[/dim]")
+
+        if assessment.has_enough_context or not assessment.questions:
+            log.write("  [green]Context sufficient.[/green]")
+            # Hide Q&A section, proceed to generation
+            self.query_one("#qa-section").add_class("hidden")
+            if self._interview_for == "clone":
+                self._do_clone()
+            else:
+                self._do_generate()
+        else:
+            log.write(f"[bold yellow]Need {len(assessment.questions)} more detail(s).[/bold yellow]")
+            self.app.call_from_thread(self._enter_interview, assessment.questions)
+
+    # ── Generation ───────────────────────────────────────────────────
+
+    @work(thread=True)
+    def _do_generate(self) -> None:
+        log = self.query_one("#status-log", RichLog)
         log.write("\n[dim]Generating new persona...[/dim]")
 
         existing_ids = [s.id for s in self._scenarios]
         loop = asyncio.new_event_loop()
         try:
             generated = loop.run_until_complete(
-                _generate_persona_async(self._request, existing_ids)
+                _generate_persona_async(self._request, self._gathered_context, existing_ids)
             )
         finally:
             loop.close()
@@ -365,8 +586,8 @@ class CreateScreen(ModalScreen[TestScenario | None]):
         self._show_generated(generated)
 
     @work(thread=True)
-    def _run_clone(self, modification: str) -> None:
-        log = self.query_one("#create-log", RichLog)
+    def _do_clone(self) -> None:
+        log = self.query_one("#status-log", RichLog)
         log.write("\n[dim]Generating modified clone...[/dim]")
 
         from baml_client.types import ExistingPersona
@@ -383,7 +604,7 @@ class CreateScreen(ModalScreen[TestScenario | None]):
         loop = asyncio.new_event_loop()
         try:
             cloned = loop.run_until_complete(
-                _clone_persona_async(original, modification, existing_ids)
+                _clone_persona_async(original, self._clone_modification, self._gathered_context, existing_ids)
             )
         finally:
             loop.close()
@@ -392,7 +613,8 @@ class CreateScreen(ModalScreen[TestScenario | None]):
         self._show_generated(cloned)
 
     def _show_generated(self, gen) -> None:
-        log = self.query_one("#create-log", RichLog)
+        self._current_generated = gen
+        log = self.query_one("#status-log", RichLog)
         log.write(f"\n[bold green]Generated Persona:[/bold green]")
         log.write(f"  [bold]ID:[/bold]      {gen.id}")
         log.write(f"  [bold]Persona:[/bold] {gen.persona}")
@@ -402,13 +624,34 @@ class CreateScreen(ModalScreen[TestScenario | None]):
             color = "cyan" if msg.role == "user" else "green"
             log.write(f"    [{color}][{msg.role}][/{color}] {msg.content}")
 
-        log.write("\n[bold]Save this persona? (y/n)[/bold]")
-        self._phase = "confirm"
+        self._phase = "review"
+        self.query_one("#qa-section").add_class("hidden")
+        self.query_one("#review-buttons").remove_class("hidden")
         inp = self.query_one("#action-input", Input)
         inp.remove_class("hidden")
         inp.disabled = False
-        inp.placeholder = "y / n"
+        inp.placeholder = "s = save, f = feedback, d = discard"
         self.app.call_from_thread(inp.focus)
+
+    @work(thread=True)
+    def _run_refine(self, feedback: str) -> None:
+        log = self.query_one("#status-log", RichLog)
+        log.write(f"\n[dim]Refining with feedback: {feedback}[/dim]")
+
+        existing_ids = [s.id for s in self._scenarios]
+        loop = asyncio.new_event_loop()
+        try:
+            refined = loop.run_until_complete(
+                _refine_persona_async(
+                    self._request, self._gathered_context,
+                    self._current_generated, feedback, existing_ids,
+                )
+            )
+        finally:
+            loop.close()
+
+        self._generated_scenario = _to_test_scenario(refined)
+        self._show_generated(refined)
 
     def _save_and_close(self) -> None:
         scenario = self._generated_scenario
@@ -434,16 +677,33 @@ async def _score_candidates_async(request: str, candidates: list) -> list:
     return list(await asyncio.gather(*[_score_one(c) for c in candidates]))
 
 
-async def _generate_persona_async(request: str, avoid_ids: list[str]):
+async def _assess_context_async(request: str, gathered_context: str):
     from baml_client.async_client import b as ab
-    return await ab.GeneratePersona(request=request, avoid_ids=avoid_ids)
+    return await ab.AssessContext(request=request, gathered_context=gathered_context)
 
 
-async def _clone_persona_async(original, modification_request: str, avoid_ids: list[str]):
+async def _generate_persona_async(request: str, context: str, avoid_ids: list[str]):
+    from baml_client.async_client import b as ab
+    return await ab.GeneratePersona(request=request, context=context, avoid_ids=avoid_ids)
+
+
+async def _clone_persona_async(original, modification_request: str, context: str, avoid_ids: list[str]):
     from baml_client.async_client import b as ab
     return await ab.CloneAndModifyPersona(
         original_persona=original,
         modification_request=modification_request,
+        context=context,
+        avoid_ids=avoid_ids,
+    )
+
+
+async def _refine_persona_async(request: str, context: str, current, feedback: str, avoid_ids: list[str]):
+    from baml_client.async_client import b as ab
+    return await ab.RefinePersona(
+        original_request=request,
+        context=context,
+        current_persona=current,
+        feedback=feedback,
         avoid_ids=avoid_ids,
     )
 
